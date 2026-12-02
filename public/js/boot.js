@@ -21,7 +21,7 @@ async function doLogin() {
 }
 function doLogout(silent) {
   try { localStorage.removeItem('tk'); sessionStorage.removeItem('tk'); } catch {}
-  TOK = ''; AUTH = false; ME = null; SUB = null; PAYWALL = false; S = freshState(); RD = PD = ND = null;
+  TOK = ''; AUTH = false; ME = null; SUB = null; PAYWALL = false; S = freshState(); RD = PD = ND = null; resetSyncMarks();
   location.hash = 'login'; V = 'login'; loadPub().then(() => { render(); if (!silent) T('تم تسجيل الخروج'); });
 }
 async function boot(fresh) {
@@ -29,16 +29,16 @@ async function boot(fresh) {
   if (!fresh) { try { TOK = localStorage.getItem('tk') || sessionStorage.getItem('tk') || ''; } catch {} }
   if (TOK) {
     try {
-      const d = await API('/state'), me = await API('/me');
+      const [d, me] = await Promise.all([API('/state'), API('/me')]);      // بالتوازي بدل واحد بعد الآخر
       ME = { email: me.email, perms: new Set(me.perms), name: '', id: null }; SUB = me.sub; PLANS = me.plans || []; TID = me.tid || '';
-      S = freshState(); const srv = d.S || {};
+      S = freshState(); const srv = d.S || {}; resetSyncMarks(); noteSrv(srv); PUSHED = Date.now();
       if (!Object.keys(srv).length) { /* أول تشغيل: نبدأ بالحالة الافتراضية */ } else { S = Object.assign(freshState(), srv); COLL.forEach(c => { if (!Array.isArray(S[c])) S[c] = []; }); }
       S.R = { ...DEF_R, ...(S.R || {}), els: { ...DEF_R.els, ...((S.R || {}).els || {}) } }; S.P = { ...DEF_P, ...(S.P || {}) }; S.NS = S.NS || {};
       AUTH = true; if (!Object.keys(srv).length) { await sync(true); await _sync(true); }
       const u = S.users.find(x => x.email.toLowerCase() === me.email.toLowerCase());
       ME.id = u ? u.id : null; ME.name = u ? u.name : 'مدير النظام';
       if (u) refreshMe(); else if (!me.perms.includes('*')) throw Object.assign(new Error('x'), { status: 401 });
-      LASTJ = snap(); if (migrateCats()) save(); if (!fresh && (V === 'pub' && !location.hash || V === 'login')) V = 'home';
+      if (migrateCats()) save(); if (!fresh && (V === 'pub' && !location.hash || V === 'login')) V = 'home';
     } catch (e) { TOK = ''; AUTH = false; ME = null; try { localStorage.removeItem('tk'); sessionStorage.removeItem('tk'); } catch {} }
   }
   if (!AUTH) { await loadPub(); PUBAT = Date.now(); }

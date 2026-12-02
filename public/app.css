@@ -152,3 +152,6 @@ footer{text-align:center;padding:20px 14px;border-top:3px solid var(--p);color:v
 .info.warnbar{background:#fff3cd;border-color:#e0a800;color:#664d03}.info.badbar{background:#f8d7da;border-color:#dc3545;color:#842029}
 .plan{display:flex;align-items:center;gap:10px;justify-content:space-between;border:1.5px solid var(--b);border-radius:12px;padding:10px 12px;margin-bottom:8px}.plan.first{border-color:var(--p)}
 .plan .pr2{margin-inline-start:auto;text-align:end;font-size:18px}.sep{display:flex;align-items:center;gap:8px;color:var(--m);margin:10px 0;font-size:13px}.sep:before,.sep:after{content:"";flex:1;border-top:1px solid var(--b)}
+
+/* هيكل التحميل الأولي (يظهر فوراً بدل الشاشة البيضاء حتى تصل البيانات) */
+.skl{padding:14px;display:grid;gap:12px}.sk{background:linear-gradient(90deg,var(--b) 25%,var(--hi) 50%,var(--b) 75%);background-size:200% 100%;animation:skl 1.2s infinite linear;border-radius:12px}.sk-h{height:52px}.sk-c{height:96px}.sk-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}.sk-s{height:72px}@keyframes skl{from{background-position:200% 0}to{background-position:-200% 0}}@media(prefers-reduced-motion:reduce){.sk{animation:none}}

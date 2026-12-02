@@ -1,6 +1,6 @@
 // تكافل — خادم Express: واجهة ثابتة + API + تخزين (Postgres أو ملف JSON)
 // يدعم: عدة مستخدمين بكلمات مرور مشفّرة، فرض الصلاحيات، دمج التعديلات المتزامنة، رفع الشعار/الغلاف، API عام.
-const express = require('express'), crypto = require('crypto'), fs = require('fs'), path = require('path');
+const express = require('express'), crypto = require('crypto'), fs = require('fs'), path = require('path'), zlib = require('zlib');
 const { ADMIN_EMAIL = 'admin@takaful.local', ADMIN_PASSWORD = 'ChangeMe123', DATABASE_URL, PORT = 3000 } = process.env;
 const MAIN = 'main', TRIAL_OPS = +process.env.TRIAL_OPS || 15;     // المؤسسة الرئيسية (غير محدودة) + عدد عمليات التجربة المجانية
 // الباقات (الأسعار بالدينار العراقي) — عدّلها هنا فقط
@@ -15,16 +15,43 @@ app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '6mb' }));
 app.use((req, res, next) => { res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin' }); next(); });
+// ضغط ردود JSON الكبيرة (gzip) — يقلّل حجم الحالة المرسلة للجوال بنحو 80%
+const wantsGz = req => /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+app.use((req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = body => {
+    const s = JSON.stringify(body);
+    if (s === undefined || s.length < 1400 || !wantsGz(req)) return json(body);
+    zlib.gzip(s, (e, z) => { if (e || res.headersSent) return e ? json(body) : null; res.set({ 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' }).send(z); });
+    return res;
+  };
+  next();
+});
 
 /* ---------- التخزين (مفتاح/قيمة) ---------- */
 let store;
 if (DATABASE_URL) {
   const { Pool } = require('pg');
   const pool = new Pool({ connectionString: DATABASE_URL, ssl: process.env.PG_SSL === 'true' ? { rejectUnauthorized: false } : false });
+  // ذاكرة مؤقتة داخل الخادم: كل طلب كان يقرأ حالة المؤسسة كاملة من Postgres (حتى للتحقق من الدخول).
+  // الكتابة تمر دائماً عبر هذا الخادم فالذاكرة تبقى مطابقة. الصور لا تُخزَّن في الذاكرة.
+  // عند تشغيل أكثر من نسخة من الخادم ضع KV_CACHE=off
+  const useMem = process.env.KV_CACHE !== 'off', mem = new Map(), ver = new Map();
+  const memOk = k => useMem && !/^(img|media):/.test(k);
+  const bump = k => ver.set(k, (ver.get(k) || 0) + 1);
   store = {
     init: () => pool.query('create table if not exists kv(k text primary key, v jsonb not null)'),
-    get: async k => (await pool.query('select v from kv where k=$1', [k])).rows[0]?.v ?? null,
-    set: (k, v) => pool.query('insert into kv(k,v) values($1,$2) on conflict(k) do update set v=excluded.v', [k, JSON.stringify(v)]),
+    get: async k => {
+      if (memOk(k) && mem.has(k)) return mem.get(k);
+      const v0 = ver.get(k), v = (await pool.query('select v from kv where k=$1', [k])).rows[0]?.v ?? null;
+      if (memOk(k) && ver.get(k) === v0) mem.set(k, v);
+      return v;
+    },
+    set: async (k, v) => {
+      bump(k); mem.delete(k);
+      await pool.query('insert into kv(k,v) values($1,$2) on conflict(k) do update set v=excluded.v', [k, JSON.stringify(v)]);
+      bump(k); if (memOk(k)) mem.set(k, v);
+    },
   };
 } else {
   const f = path.join(__dirname, 'data', 'db.json');
@@ -139,18 +166,22 @@ function countOps(cur, merged) {
 }
 const isAll = (S, roleId) => { const r = (S.roles || []).find(x => x.id === roleId); return !!(r && (r.perms || []).includes('*')); };
 
-function mergeColl(c, cur = [], inc = [], u, S) {
+// ختم الخادم _s: رقم متزايد لكل سجل يتغير — يسمح للعميل بطلب «ما تغيّر منذ آخر مزامنة» فقط
+let SEQ = Date.now();
+const nextSeq = () => (SEQ = Math.max(SEQ + 1, Date.now()));
+function mergeColl(c, cur = [], inc = [], u, S, s = 0) {
   const m = new Map(cur.map(x => [x.id, x]));
   const allowed = canWrite(u, c);
   for (const x of inc) {
     if (!x || typeof x.id !== 'string' || x.id.length > 40) continue;
     const o = m.get(x.id);
     if (c === 'nf') {                                         // الإشعارات: دمج علامات القراءة فقط
-      if (o) o.read = { ...(o.read || {}), ...(x.read || {}) }; else if (!o) m.set(x.id, { ...x, read: x.read || {} });
+      if (!o) m.set(x.id, { ...x, read: x.read || {}, _s: s });
+      else if (Object.keys(x.read || {}).some(e => !(o.read || {})[e])) m.set(x.id, { ...o, read: { ...(o.read || {}), ...(x.read || {}) }, _s: s });
       continue;
     }
     if (o && (x._u || 0) <= (o._u || 0)) continue;           // الأحدث يفوز
-    if (c === 'log') { if (!o) m.set(x.id, x); continue; }
+    if (c === 'log') { if (!o) m.set(x.id, { ...x, _s: s }); continue; }
     let rec = x;
     if (c === 'users') {
       const mine = u.id && x.id === u.id;
@@ -160,16 +191,16 @@ function mergeColl(c, cur = [], inc = [], u, S) {
       if (u.id && x.id === u.id && o && o.role !== rec.role && !u.has('*')) rec = { ...rec, role: o.role, status: o.status };
     } else if (!allowed) continue;
     if (c === 'roles' && !u.has('*') && ((rec.perms || []).includes('*') || (o && (o.perms || []).includes('*')))) continue;
-    m.set(x.id, rec);
+    m.set(x.id, { ...rec, _s: s });
   }
   let out = [...m.values()].sort((a, b) => (a._c || 0) - (b._c || 0) || (a.id < b.id ? -1 : 1));
   if (c === 'log') out = out.slice(-3000);
   if (c === 'nf') out = out.slice(-400);
   return out;
 }
-function mergeState(cur, inc, u) {
+function mergeState(cur, inc, u, s) {
   const out = { ...cur };
-  for (const c of COLL) out[c] = mergeColl(c, cur[c], Array.isArray(inc[c]) ? inc[c] : [], u, cur);
+  for (const c of COLL) out[c] = mergeColl(c, cur[c], Array.isArray(inc[c]) ? inc[c] : [], u, cur, s);
   for (const [k, perm] of Object.entries(OBJ)) {
     const a = cur[k], b = inc[k];
     if (b && typeof b === 'object' && (!a || (b._u || 0) > (a._u || 0)) && (!perm || u.has(perm))) out[k] = b;
@@ -185,8 +216,17 @@ function ensureAdmin(S, owner = ADMIN_EMAIL, ownerName = 'مدير النظام'
   if (!S.users.some(x => lc(x.email) === lc(owner))) {
     let role = (S.roles || []).find(r => (r.perms || []).includes('*'));
     if (!role) { role = { id: 'r_admin', name: 'مدير المؤسسة', perms: ['*'], sys: true, _c: 1, _u: 1 }; (S.roles = S.roles || []).push(role); }
-    S.users.push({ id: 'u_admin', name: ownerName, email: owner, phone: '', role: role.id, status: 'مفعل', _c: 1, _u: 1 });
+    S.users.push({ id: 'u_admin', name: ownerName, email: owner, phone: '', role: role.id, status: 'مفعل', _c: 1, _u: 1, _s: SEQ });
   }
+}
+// ما تغيّر منذ since + نسخة الخادم من كل سجل أرسله العميل (لتصحيح التعارض كما كان سابقاً)
+function deltaOf(S, since, inc) {
+  const o = { R: S.R, P: S.P, NS: S.NS };
+  for (const c of COLL) {
+    const sent = new Set((Array.isArray(inc[c]) ? inc[c] : []).map(x => x && x.id));
+    o[c] = (S[c] || []).filter(x => (x._s || 0) > since || sent.has(x.id));
+  }
+  return o;
 }
 
 /* ---------- API: الدخول ---------- */
@@ -245,9 +285,12 @@ const subOfReq = async req => req.tid === MAIN ? null : subInfo((await tenantsOf
 app.get('/api/me', auth, async (req, res) => res.json({ email: req.user.email, perms: [...req.user.perms], tid: req.tid, sub: await subOfReq(req), plans: PLANS }));
 
 app.get('/api/state', auth, async (req, res) => {
-  const st = await stateOf(req.tid); st.S = st.S || {};
-  if (req.user.has('*')) { const t = req.tid === MAIN ? null : (await tenantsOf())[req.tid]; ensureAdmin(st.S, t ? t.owner : ADMIN_EMAIL, t ? t.name : 'مدير النظام'); }
-  res.json({ S: st.S });
+  const S0 = (await stateOf(req.tid)).S || {}, S = { ...S0 };       // نسخة سطحية: الحالة المخزّنة في الذاكرة لا تُعدَّل
+  if (req.user.has('*')) {
+    S.users = [...(S0.users || [])]; S.roles = [...(S0.roles || [])];
+    const t = req.tid === MAIN ? null : (await tenantsOf())[req.tid]; ensureAdmin(S, t ? t.owner : ADMIN_EMAIL, t ? t.name : 'مدير النظام');
+  }
+  res.json({ S });
 });
 
 app.put('/api/state', auth, (req, res) => serial(async () => {
@@ -256,9 +299,10 @@ app.put('/api/state', auth, (req, res) => serial(async () => {
     if (!inc || typeof inc !== 'object') return res.status(400).json({ error: 'bad_body' });
     const st = await stateOf(req.tid), cur = st.S || {}, T = req.tid === MAIN ? null : await tenantsOf(), t = T && T[req.tid];
     if (T && !t) return res.status(403).json({ error: 'suspended' });
-    const first = !Object.keys(cur).length;
-    const merged = first && req.user.has('*') ? { ...inc } : mergeState(cur, inc, req.user);
-    if (first) for (const c of COLL) merged[c] = Array.isArray(merged[c]) ? merged[c] : [];
+    const first = !Object.keys(cur).length, s = nextSeq();
+    const since = Number.isFinite(req.body.since) ? req.body.since : null;   // null = عميل قديم يريد الحالة كاملة
+    const merged = first && req.user.has('*') ? { ...inc } : mergeState(cur, inc, req.user, s);
+    if (first) for (const c of COLL) merged[c] = (Array.isArray(merged[c]) ? merged[c] : []).filter(x => x && typeof x === 'object').map(x => ({ ...x, _s: s }));
     ensureAdmin(merged, t ? t.owner : ADMIN_EMAIL, t ? t.name : 'مدير النظام');
     if (t && first) merged.P = { ...(merged.P || {}), name: t.org, _u: Date.now() };
     if (t && !first) {                                                // حدّ التجربة / الاشتراك
@@ -269,8 +313,10 @@ app.put('/api/state', auth, (req, res) => serial(async () => {
         if (sb.state === 'trial') { t.ops += d; await store.set('tenants', T); }
       }
     }
-    await store.set(kS(req.tid), { S: merged });
-    res.json({ S: merged, sub: t ? subInfo(t) : null });
+    const dirty = first || COLL.some(c => (merged[c] || []).some(x => x._s === s)) || ['R', 'P'].some(k => merged[k] !== cur[k]) ||
+      JSON.stringify(merged.NS || {}) !== JSON.stringify(cur.NS || {});
+    if (dirty) await store.set(kS(req.tid), { S: merged });             // لا كتابة في القاعدة إن لم يتغير شيء (المزامنة الدورية كل 25 ثانية)
+    res.json({ S: since === null ? merged : deltaOf(merged, since, inc), sub: t ? subInfo(t) : null });
   } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
 }));
 
@@ -292,7 +338,8 @@ app.delete('/api/upload/:name', auth, need('settings.public'), async (req, res) 
 app.get('/api/img/:name', async (req, res) => {
   const tid = isTid(req.query.t) ? req.query.t : MAIN, r = IMG[req.params.name] && await store.get(imgKey(tid, req.params.name));
   if (!r) return res.status(404).end();
-  res.set({ 'Content-Type': r.type, 'Cache-Control': 'public, max-age=300' }).send(Buffer.from(r.b64, 'base64'));
+  // الرابط المحفوظ يحمل ?v= ويتغير عند كل رفع جديد، فيمكن تخزينه طويلاً في المتصفح
+  res.set({ 'Content-Type': r.type, 'Cache-Control': req.query.v ? 'public, max-age=31536000, immutable' : 'public, max-age=300' }).send(Buffer.from(r.b64, 'base64'));
 });
 
 /* ---------- API: صور الحملات والمشاريع (مرفوعة من الاستوديو) ---------- */
@@ -310,7 +357,7 @@ app.post('/api/media', auth, async (req, res) => {
 app.get('/api/media/:id', async (req, res) => {
   const r = /^[a-f0-9]{16}$/.test(req.params.id) && await store.get('media:' + req.params.id);
   if (!r) return res.status(404).end();
-  res.set({ 'Content-Type': r.type, 'Cache-Control': 'public, max-age=86400' }).send(Buffer.from(r.b64, 'base64'));
+  res.set({ 'Content-Type': r.type, 'Cache-Control': 'public, max-age=31536000, immutable' }).send(Buffer.from(r.b64, 'base64'));   // المعرّف لا يتغير محتواه أبداً
 });
 
 /* ---------- API: إدارة الاشتراكات (مدير المنصة فقط) ---------- */
@@ -336,20 +383,33 @@ app.post('/api/admin/subscribe', auth, platformAdmin, (req, res) => serial(async
 
 /* ---------- API: عام (للزوار) ---------- */
 const num = v => +v || 0;
-const rcNo = (d, all) => {
-  const y = String(d.date || '').slice(0, 4), L = all.filter(x => String(x.date || '').slice(0, 4) === y).sort((a, b) => (a._c || 0) - (b._c || 0) || (a.id < b.id ? -1 : 1));
-  return `DON-${y}-${String(L.findIndex(x => x.id === d.id) + 1).padStart(4, '0')}`;
-};
 const confirmed = d => !d.deleted && d.status !== 'بانتظار التأكيد';
 const approved = e => !e.deleted && e.status !== 'بانتظار الموافقة';
 const normPhone = s => String(s || '').replace(/[٠-٩]/g, c => '٠١٢٣٤٥٦٧٨٩'.indexOf(c)).replace(/\D/g, '').replace(/^00/, '').replace(/^964/, '').replace(/^0+/, '');
 const safeUrl = u => /^(https?:\/\/|\/api\/media\/[a-f0-9]{16}$)/i.test(u) ? u : '';
 
+// أرقام الوصولات تُحسب مرة واحدة لكل نسخة من الحالة (كانت تُرتَّب كل التبرعات لكل تبرع ← بطء شديد مع آلاف التبرعات)
+const rcCache = new WeakMap();
+function rcMap(all) {
+  let m = rcCache.get(all); if (m) return m;
+  m = new Map(); const byY = new Map();
+  for (const d of all) { const y = String(d.date || '').slice(0, 4); if (!byY.has(y)) byY.set(y, []); byY.get(y).push(d); }
+  for (const [y, L] of byY) { L.sort((a, b) => (a._c || 0) - (b._c || 0) || (a.id < b.id ? -1 : 1)); L.forEach((d, i) => m.set(d.id, `DON-${y}-${String(i + 1).padStart(4, '0')}`)); }
+  rcCache.set(all, m); return m;
+}
+// الصفحة العامة: تُحسب مرة لكل نسخة من الحالة (تتجدد تلقائياً عند أي حفظ)
+let pubMemo = { S: null, body: null };
 app.get('/api/public', async (_, res) => {
-  const S = (await stateOf()).S || {}, P = S.P || {}, sec = P.sections || {};
+  const S = (await stateOf()).S || {};
+  if (pubMemo.S !== S) pubMemo = { S, body: buildPublic(S) };
+  res.json(pubMemo.body);
+});
+function buildPublic(S) {
+  const P = S.P || {}, sec = P.sections || {};
   const live = a => (S[a] || []).filter(x => !x.deleted);
   const dons = live('donations').filter(confirmed), exps = live('expenses').filter(approved);
-  const raised = id => dons.filter(d => d.campaign === id).reduce((t, d) => t + num(d.amount), 0);
+  const byCamp = new Map(); for (const d of dons) byCamp.set(d.campaign, (byCamp.get(d.campaign) || 0) + num(d.amount));
+  const raised = id => byCamp.get(id) || 0;
   const on = k => sec[k] !== false;
   const camp = c => {
     const r = raised(c.id), st = c.status === 'نشطة' && num(c.goal) > 0 && r >= num(c.goal) ? 'مكتملة' : c.status;
@@ -364,23 +424,23 @@ app.get('/api/public', async (_, res) => {
   if (det.beneficiaries !== false) stats.beneficiaries = live('beneficiaries').filter(x => x.status === 'نشط').length;
   const fin = P.fin ? { donations: dons.reduce((t, d) => t + num(d.amount), 0), expenses: exps.reduce((t, e) => t + num(e.amount), 0) } : null;
   if (fin) fin.balance = fin.donations - fin.expenses;
-  res.json({
+  return {
     empty: !Object.keys(S).length,
-    org: { name: P.name || 'المؤسسة', about: P.about || '', logo: P.logo || '', cover: P.cover || '', phone: P.phone || '', email: P.email || '', site: safeUrl(P.site), address: P.address || '', city: P.city || '', province: P.province || '', social: Object.fromEntries(Object.entries(P.social || {}).map(([k, v]) => [k, safeUrl(v)])), slider: (P.slider || []).map(safeUrl).filter(Boolean), videos: (P.videos || []).map(safeUrl).filter(Boolean), sections: Object.fromEntries(['about', 'stats', 'camps', 'proj', 'gal', 'vid', 'cont', 'soc'].map(k => [k, on(k)])) },
+    org:{ name: P.name || 'المؤسسة', about: P.about || '', logo: P.logo || '', cover: P.cover || '', phone: P.phone || '', email: P.email || '', site: safeUrl(P.site), address: P.address || '', city: P.city || '', province: P.province || '', social: Object.fromEntries(Object.entries(P.social || {}).map(([k, v]) => [k, safeUrl(v)])), slider: (P.slider || []).map(safeUrl).filter(Boolean), videos: (P.videos || []).map(safeUrl).filter(Boolean), sections: Object.fromEntries(['about', 'stats', 'camps', 'proj', 'gal', 'vid', 'cont', 'soc'].map(k => [k, on(k)])) },
     campaigns, projects, stats, fin,
-  });
-});
+  };
+}
 
 // التحقق من التبرعات برقم الهاتف أو برقم الوصل
 app.post('/api/verify', limiter('verify', 30), async (req, res) => {
   const S = (await stateOf()).S || {}, q = String(req.body?.q ?? req.body?.phone ?? '').trim();
   if (!q) return res.json({ found: false });
-  const all = S.donations || [], live = all.filter(confirmed);
+  const all = S.donations || [], live = all.filter(confirmed), rc = rcMap(all);
   const camp = id => (S.campaigns || []).find(c => c.id === id), fund = id => (S.funds || []).find(f => f.id === id);
-  const row = d => ({ no: rcNo(d, all), amount: num(d.amount), campaign: camp(d.campaign)?.name || '', fund: fund(d.fund)?.name || '', date: d.date, method: d.method });
+  const row = d => ({ no: rc.get(d.id), amount: num(d.amount), campaign: camp(d.campaign)?.name || '', fund: fund(d.fund)?.name || '', date: d.date, method: d.method });
   const m = /^don-(\d{4})-(\d+)$/i.exec(q);
   if (m) {
-    const d = live.find(x => rcNo(x, all).toLowerCase() === q.toLowerCase());
+    const d = live.find(x => rc.get(x.id).toLowerCase() === q.toLowerCase());
     return res.json(d ? { found: true, by: 'receipt', donations: [row(d)] } : { found: false });
   }
   const p = normPhone(q);
@@ -392,8 +452,30 @@ app.post('/api/verify', limiter('verify', 30), async (req, res) => {
 
 /* ---------- الواجهة ---------- */
 app.use('/api', (_, res) => res.status(404).json({ error: 'not_found' }));
-app.use(express.static(path.join(__dirname, 'public'), { maxAge: 0, etag: true }));
-app.use((_, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+// ملفات نصية مضغوطة gzip مرة واحدة وتُحفظ في الذاكرة؛ يبقى التحقق من التحديث عند كل تحميل (no-cache + ETag)
+const PUB_DIR = path.join(__dirname, 'public'), gzMemo = new Map();
+const GZ_TYPES = { '.js': 'application/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
+function sendGz(file, req, res, next) {
+  let st; try { st = fs.statSync(file); } catch { return next(); }
+  if (!st.isFile()) return next();
+  const key = file + ':' + st.mtimeMs + ':' + st.size;
+  let e = gzMemo.get(file);
+  if (!e || e.key !== key) { e = { key, etag: `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`, z: zlib.gzipSync(fs.readFileSync(file), { level: 9 }) }; gzMemo.set(file, e); }
+  res.set({ 'Content-Type': GZ_TYPES[path.extname(file)], 'Cache-Control': 'no-cache', ETag: e.etag, Vary: 'Accept-Encoding' });
+  if (req.headers['if-none-match'] === e.etag) return res.status(304).end();
+  res.set('Content-Encoding', 'gzip').send(e.z);
+}
+app.get('*', (req, res, next) => {
+  if (!wantsGz(req)) return next();
+  let p; try { p = decodeURIComponent(req.path); } catch { return next(); }
+  if (p === '/') p = '/index.html';
+  if (!GZ_TYPES[path.extname(p)]) return next();
+  const file = path.join(PUB_DIR, p);
+  if (!file.startsWith(PUB_DIR + path.sep)) return next();
+  sendGz(file, req, res, next);
+});
+app.use(express.static(PUB_DIR, { maxAge: 0, etag: true }));
+app.use((req, res, next) => wantsGz(req) && req.method === 'GET' ? sendGz(path.join(PUB_DIR, 'index.html'), req, res, next) : res.sendFile(path.join(PUB_DIR, 'index.html')));
 
 /* ---------- منع الخمول: الخادم ينبّه نفسه كل 10 دقائق عبر رابطه العام ---------- */
 function keepAlive() {

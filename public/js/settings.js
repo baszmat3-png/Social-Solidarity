@@ -96,12 +96,17 @@ function pubSet() {
 <button class="btn" onclick="pdSave()"><i class="bi bi-check2-circle"></i> حفظ الإعدادات</button>`;
 }
 function imgUp(name, inp) {
-  const f = inp.files[0]; if (!f) return; const lim = name === 'logo' ? 2 : 4;
-  if (!/^image\/(png|jpeg|webp)$/.test(f.type)) { inp.value = ''; return T('⚠️ الصيغة غير مدعومة (PNG / JPG / WEBP)'); }
-  if (f.size > lim * 1024 * 1024) { inp.value = ''; return T(`⚠️ الحجم أكبر من ${lim}MB`); }
-  const r = new FileReader(); r.onload = async () => {
-    try { const d = await API('/upload/' + name, { method: 'POST', body: JSON.stringify({ data: r.result }) }); PD[name] = d.url; T('✅ تم رفع الصورة — اضغط حفظ لاعتمادها'); render(true); } catch (e) { T(e.message === 'too_large' ? '⚠️ الصورة كبيرة' : '⚠️ تعذّر رفع الصورة'); }
-  }; r.readAsDataURL(f);
+  const f = inp.files[0]; if (!f) return; inp.value = '';
+  if (!/^image\/(png|jpeg|webp)$/.test(f.type)) return T('⚠️ الصيغة غير مدعومة (PNG / JPG / WEBP)');
+  if (f.size > 25 * 1024 * 1024) return T('⚠️ حجم الصورة كبير جداً');
+  // تصغير وضغط قبل الرفع: الشعار 512px (WebP يحفظ الشفافية) والغلاف 1920px JPEG
+  (async () => {
+    try {
+      T('⏳ جارٍ رفع الصورة...');
+      const data = name === 'logo' ? await imgShrink(f, 512, 0.9, 'image/webp') : await imgShrink(f, 1920, 0.82);
+      const d = await API('/upload/' + name, { method: 'POST', body: JSON.stringify({ data }) }); PD[name] = d.url; T('✅ تم رفع الصورة — اضغط حفظ لاعتمادها'); render(true);
+    } catch (e) { T(e.message === 'too_large' ? '⚠️ الصورة كبيرة' : '⚠️ تعذّر رفع الصورة'); }
+  })();
 }
 async function imgDel(name) { try { await API('/upload/' + name, { method: 'DELETE' }); PD[name] = ''; T('تم الحذف — اضغط حفظ'); render(true); } catch { T('⚠️ تعذّر الحذف'); } }
 function pdSave() {

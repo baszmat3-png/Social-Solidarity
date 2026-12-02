@@ -89,35 +89,46 @@ async function API(p, o = {}) {
   if (!r.ok) { const e = new Error((j && j.error) || r.status); e.status = r.status; e.data = j; throw e; }
   return j;
 }
+/* المزامنة التفاضلية: نرسل ما تغيّر محلياً فقط، ويعيد الخادم ما تغيّر منذ آخر ختم (_s) رأيناه */
+let SEQ = 0, KNOWN = {}, PUSHED = 0, MCH = false;
+function noteSrv(srv) {
+  for (const c of COLL) for (const x of srv[c] || []) { (KNOWN[c] = KNOWN[c] || new Set()).add(x.id); if ((x._s || 0) > SEQ) SEQ = x._s; }
+}
+function resetSyncMarks() { SEQ = 0; KNOWN = {}; PUSHED = 0; }
+function dirtyState() {
+  const o = { R: S.R, P: S.P, NS: S.NS };
+  for (const c of COLL) o[c] = !SEQ ? S[c] : S[c].filter(x => !(KNOWN[c] && KNOWN[c].has(x.id)) || (x._u || 0) >= PUSHED);   // أول مزامنة: كل شيء كما كان
+  return o;
+}
 function mergeLocal(srv) {
-  const isNew = {};
+  const isNew = {}; MCH = false;
   for (const c of COLL) {
+    if (!(srv[c] || []).length) continue;
     const m = new Map(S[c].map(x => [x.id, x]));
     for (const x of srv[c] || []) {
       const o = m.get(x.id);
-      if (!o) { m.set(x.id, x); if (c === 'nf') isNew[x.id] = x; }
-      else if (c === 'nf') o.read = { ...(x.read || {}), ...(o.read || {}) };
-      else if ((x._u || 0) > (o._u || 0)) m.set(x.id, x);
+      if (!o) { m.set(x.id, x); MCH = true; if (c === 'nf') isNew[x.id] = x; }
+      else if (c === 'nf') { const r = { ...(x.read || {}), ...(o.read || {}) }; if (Object.keys(r).length !== Object.keys(o.read || {}).length) MCH = true; o.read = r; }
+      else if ((x._u || 0) > (o._u || 0)) { m.set(x.id, x); MCH = true; }
     }
     S[c] = [...m.values()].sort((a, b) => (a._c || 0) - (b._c || 0) || (a.id < b.id ? -1 : 1));
   }
-  for (const k of ['R', 'P']) if (srv[k] && (srv[k]._u || 0) >= ((S[k] || {})._u || 0)) S[k] = srv[k];
+  for (const k of ['R', 'P']) if (srv[k] && (srv[k]._u || 0) >= ((S[k] || {})._u || 0)) { if (srv[k] !== S[k] && (srv[k]._u || 0) !== ((S[k] || {})._u || 0)) MCH = true; S[k] = srv[k]; }
   S.NS = { ...(srv.NS || {}), ...Object.fromEntries(Object.entries(S.NS || {}).filter(([e, v]) => !(srv.NS || {})[e] || (v._u || 0) > srv.NS[e]._u)) };
   return isNew;
 }
-let syncing = false, again = false, saveT, LASTJ = '';
-const snap = () => JSON.stringify(S);
+let syncing = false, again = false, saveT;
 async function sync(quiet) {
   if (!AUTH || PAYWALL) return;
   if (syncing) { again = true; return; }
   syncing = true;
   try {
-    const d = await API('/state', { method: 'PUT', body: JSON.stringify({ S }) });
-    updSub(d.sub);
-    const before = snap(), nw = mergeLocal(d.S);
+    const mark = Date.now();
+    const d = await API('/state', { method: 'PUT', body: JSON.stringify({ S: dirtyState(), since: SEQ }) });
+    PUSHED = mark; updSub(d.sub);
+    const nw = mergeLocal(d.S); noteSrv(d.S);
     deliver(nw);
-    if (snap() !== before && !$('.m') && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '')) render(true);
-    LASTJ = snap();
+    if (MCH && !$('.m') && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '')) render(true);
   } catch (e) {
     if (e.status === 401) { doLogout(true); }
     else if (e.status === 402) paywall(e.data);

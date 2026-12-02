@@ -21,7 +21,7 @@ async function doLogin() {
 }
 function doLogout(silent) {
   try { localStorage.removeItem('tk'); sessionStorage.removeItem('tk'); } catch {}
-  TOK = ''; AUTH = false; ME = null; S = freshState(); RD = PD = ND = null;
+  TOK = ''; AUTH = false; ME = null; SUB = null; PAYWALL = false; S = freshState(); RD = PD = ND = null;
   location.hash = 'login'; V = 'login'; loadPub().then(() => { render(); if (!silent) T('تم تسجيل الخروج'); });
 }
 async function boot(fresh) {
@@ -30,7 +30,7 @@ async function boot(fresh) {
   if (TOK) {
     try {
       const d = await API('/state'), me = await API('/me');
-      ME = { email: me.email, perms: new Set(me.perms), name: '', id: null };
+      ME = { email: me.email, perms: new Set(me.perms), name: '', id: null }; SUB = me.sub; PLANS = me.plans || []; TID = me.tid || '';
       S = freshState(); const srv = d.S || {};
       if (!Object.keys(srv).length) { /* أول تشغيل: نبدأ بالحالة الافتراضية */ } else { S = Object.assign(freshState(), srv); COLL.forEach(c => { if (!Array.isArray(S[c])) S[c] = []; }); }
       S.R = { ...DEF_R, ...(S.R || {}), els: { ...DEF_R.els, ...((S.R || {}).els || {}) } }; S.P = { ...DEF_P, ...(S.P || {}) }; S.NS = S.NS || {};

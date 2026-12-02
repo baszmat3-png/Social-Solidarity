@@ -86,7 +86,7 @@ const canAny = (e, ...a) => a.some(x => can(e + '.' + x));
 async function API(p, o = {}) {
   const r = await fetch('/api' + p, { ...o, headers: { 'Content-Type': 'application/json', ...(TOK ? { Authorization: 'Bearer ' + TOK } : {}) } });
   let j = null; try { j = await r.json(); } catch {}
-  if (!r.ok) { const e = new Error((j && j.error) || r.status); e.status = r.status; throw e; }
+  if (!r.ok) { const e = new Error((j && j.error) || r.status); e.status = r.status; e.data = j; throw e; }
   return j;
 }
 function mergeLocal(srv) {
@@ -108,17 +108,19 @@ function mergeLocal(srv) {
 let syncing = false, again = false, saveT, LASTJ = '';
 const snap = () => JSON.stringify(S);
 async function sync(quiet) {
-  if (!AUTH) return;
+  if (!AUTH || PAYWALL) return;
   if (syncing) { again = true; return; }
   syncing = true;
   try {
     const d = await API('/state', { method: 'PUT', body: JSON.stringify({ S }) });
+    updSub(d.sub);
     const before = snap(), nw = mergeLocal(d.S);
     deliver(nw);
     if (snap() !== before && !$('.m') && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '')) render(true);
     LASTJ = snap();
   } catch (e) {
     if (e.status === 401) { doLogout(true); }
+    else if (e.status === 402) paywall(e.data);
     else if (!quiet) T('⚠️ تعذّر الحفظ على الخادم — سيُعاد المحاولة');
   } finally { syncing = false; if (again) { again = false; sync(true); } }
 }

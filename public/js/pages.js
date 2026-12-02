@@ -7,8 +7,8 @@ const NV = [['home', 'الرئيسية', 'bi-house-gear'], ['profile', 'معلو
   ['funds', 'الصناديق', 'bi-safe', 'funds.view'], ['transfers', 'تدوير الأموال', 'bi-arrow-left-right', 'funds.view'], ['donations', 'التبرعات', 'bi-cash-coin', 'donations.view'], ['expenses', 'الصرفيات', 'bi-cash', 'expenses.view'],
   ['campaigns', 'الحملات', 'bi-megaphone', 'campaigns.view'], ['projects', 'المشاريع', 'bi-building-gear', 'projects.view'], ['reports', 'التقارير', 'bi-graph-up', 'reports.access'], ['audit', 'سجل العمليات', 'bi-clock-history', 'system.audit'],
   ['settings', 'الإعدادات', 'bi-gear-fill', 'settings.any'], ['receipts', 'إعدادات الوصولات', 'bi-receipt', 'settings.org'], ['public-set', 'إعدادات العرض العام', 'bi-globe-americas', 'settings.public'],
-  ['notifs', 'الإشعارات', 'bi-bell'], ['notif-set', 'إعدادات الإشعارات', 'bi-sliders'], ['pub', 'الواجهة العامة', 'bi-globe'], ['out', 'تسجيل الخروج', 'bi-box-arrow-right']];
-const nvOk = x => !x[3] || (x[3] === 'settings.any' ? can('settings.org') || can('settings.public') : can(x[3]));
+  ['notifs', 'الإشعارات', 'bi-bell'], ['notif-set', 'إعدادات الإشعارات', 'bi-sliders'], ['pub', 'الواجهة العامة', 'bi-globe'], ['subs', 'الاشتراكات', 'bi-credit-card-2-front', 'platform'], ['out', 'تسجيل الخروج', 'bi-box-arrow-right']];
+const nvOk = x => !x[3] || (x[3] === 'platform' ? TID === 'main' && can('*') : x[3] === 'settings.any' ? can('settings.org') || can('settings.public') : can(x[3]));
 const PUBV = ['pub', 'orgs', 'camps', 'projs', 'verify', 'org', 'login'];
 let V = 'pub', DEFERRED = null;
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); DEFERRED = e; render(true); });
@@ -44,14 +44,14 @@ function view() {
   if (AUTH && !PUBV.includes(V)) {
     if (ENT[V]) return listPage(V);
     const m = /^rep-(\w+)$/.exec(V); if (m) return reportPage(m[1]);
-    const f = ({ home, profile, roles, cats, reports, audit, notifs, 'notif-set': notifSet, receipts, 'public-set': pubSet, settings: settingsHub })[V];
+    const f = ({ home, profile, roles, cats, reports, audit, notifs, 'notif-set': notifSet, receipts, 'public-set': pubSet, settings: settingsHub, subs: subsPage })[V];
     return f ? f() : home();
   }
   return ({ pub: pubHome, orgs: pubOrgs, camps: pubCamps, projs: pubProjs, verify: pubVerify, org: pubOrg, login })[V]();
 }
 function shell() {
   const n = unread();
-  return `<div class="bar"><span class="logo" onclick="go('home')">تكافل <i class="bi bi-heart-pulse-fill"></i></span><span>${DEFERRED ? `<button class="ib" onclick="installApp()" title="تثبيت"><i class="bi bi-download" style="color:var(--p)"></i></button>` : ''}<button class="ib" onclick="go('notifs')" title="الإشعارات"><i class="bi bi-bell-fill"></i>${n ? `<span class="dot">${n}</span>` : ''}</button><button class="ib" onclick="th()" title="الوضع الليلي"><i class="bi bi-moon-stars-fill"></i></button><button class="ib" onclick="refreshNow()" title="تحديث"><i class="bi bi-arrow-clockwise"></i></button><button class="ib" onclick="history.back()" title="رجوع"><i class="bi bi-arrow-left-circle"></i></button><button class="ib" onclick="dr()"><i class="bi bi-list"></i></button></span></div>${npr()}`;
+  return `<div class="bar"><span class="logo" onclick="go('home')">تكافل <i class="bi bi-heart-pulse-fill"></i></span><span>${DEFERRED ? `<button class="ib" onclick="installApp()" title="تثبيت"><i class="bi bi-download" style="color:var(--p)"></i></button>` : ''}<button class="ib" onclick="go('notifs')" title="الإشعارات"><i class="bi bi-bell-fill"></i>${n ? `<span class="dot">${n}</span>` : ''}</button><button class="ib" onclick="th()" title="الوضع الليلي"><i class="bi bi-moon-stars-fill"></i></button><button class="ib" onclick="refreshNow()" title="تحديث"><i class="bi bi-arrow-clockwise"></i></button><button class="ib" onclick="history.back()" title="رجوع"><i class="bi bi-arrow-left-circle"></i></button><button class="ib" onclick="dr()"><i class="bi bi-list"></i></button></span></div>${subBar()}${npr()}`;
 }
 async function refreshNow() { T('جارٍ التحديث...'); await sync(true); render(true); T('✅ تم التحديث'); }
 function npr() {
@@ -276,5 +276,10 @@ function nfRead(id) { const t = Date.now(); (id ? S.nf.filter(x => x.id === id) 
 
 /* ---------- تسجيل الدخول ---------- */
 function login() {
-  return `<div class="lg"><div class="card ct"><div class="logo" style="font-size:36px;color:#0b6b63;justify-content:center">تكافل <i class="bi bi-heart-pulse-fill" style="color:#0b6b63"></i></div><p class="sm">منصة إدارة العمل الخيري الشاملة</p><div id="le" style="display:none;background:#f8d7da;color:#842029;border-radius:9px;padding:8px;margin-bottom:8px;font-size:14px"></div><input id="lu" type="email" placeholder="البريد الإلكتروني" autocomplete="username" dir="ltr" style="text-align:start" onkeydown="if(event.key=='Enter')$('#lw').focus()"><input id="lw" type="password" placeholder="كلمة المرور" autocomplete="current-password" onkeydown="if(event.key=='Enter')doLogin()"><label class="f" style="text-align:start;display:flex;gap:6px;align-items:center"><input type="checkbox" id="lr" checked> تذكرني</label><button class="btn" id="lb" style="background:#0b6b63" onclick="doLogin()"><i class="bi bi-box-arrow-in-right"></i> تسجيل الدخول</button><p><a style="color:#0b6b63;cursor:pointer" onclick="go('pub')">العودة للصفحة الرئيسية <i class="bi bi-arrow-left"></i></a></p></div></div>`;
+  const inp = (id, ph, t = 'text', x = '') => `<input id="${id}" type="${t}" placeholder="${ph}" ${x}>`;
+  return `<div class="lg"><div class="card ct"><div class="logo" style="font-size:36px;color:#0b6b63;justify-content:center">تكافل <i class="bi bi-heart-pulse-fill" style="color:#0b6b63"></i></div><p class="sm">منصة إدارة العمل الخيري الشاملة</p><div id="le" style="display:none;background:#f8d7da;color:#842029;border-radius:9px;padding:8px;margin-bottom:8px;font-size:14px"></div>
+<div id="lform"><input id="lu" type="email" placeholder="البريد الإلكتروني" autocomplete="username" dir="ltr" style="text-align:start" onkeydown="if(event.key=='Enter')$('#lw').focus()"><input id="lw" type="password" placeholder="كلمة المرور" autocomplete="current-password" onkeydown="if(event.key=='Enter')doLogin()"><label class="f" style="text-align:start;display:flex;gap:6px;align-items:center"><input type="checkbox" id="lr" checked> تذكرني</label><button class="btn" id="lb" style="background:#0b6b63" onclick="doLogin()"><i class="bi bi-box-arrow-in-right"></i> تسجيل الدخول</button><div class="sep"><span>أو</span></div><button class="btn o" style="color:#0b6b63;border-color:#0b6b63" onclick="showReg(true)"><i class="bi bi-person-plus"></i> إنشاء حساب تجريبي مجاني</button><div class="sm" style="margin-top:6px">جرّب النظام بـ 15 عملية مجاناً — بدون بطاقة</div></div>
+<div id="rform" style="display:none"><b style="color:#0b6b63">إنشاء حساب مؤسسة جديد</b>${inp('ro', 'اسم المؤسسة')}${inp('rn', 'اسمك الكامل')}${inp('re', 'البريد الإلكتروني', 'email', 'dir="ltr" style="text-align:start" autocomplete="email"')}${inp('rp', 'كلمة المرور (6 أحرف على الأقل)', 'password', 'autocomplete="new-password"')}${inp('rp2', 'تأكيد كلمة المرور', 'password', 'autocomplete="new-password" onkeydown="if(event.key==\'Enter\')doRegister()"')}<button class="btn" id="rb" style="background:#0b6b63" onclick="doRegister()"><i class="bi bi-person-plus"></i> إنشاء الحساب</button><p><a style="color:#0b6b63;cursor:pointer" onclick="showReg(false)">لدي حساب — تسجيل الدخول</a></p></div>
+<p><a style="color:#0b6b63;cursor:pointer" onclick="go('pub')">العودة للصفحة الرئيسية <i class="bi bi-arrow-left"></i></a></p></div></div>`;
 }
+

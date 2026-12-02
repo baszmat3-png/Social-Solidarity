@@ -2,6 +2,13 @@
 // يدعم: عدة مستخدمين بكلمات مرور مشفّرة، فرض الصلاحيات، دمج التعديلات المتزامنة، رفع الشعار/الغلاف، API عام.
 const express = require('express'), crypto = require('crypto'), fs = require('fs'), path = require('path');
 const { ADMIN_EMAIL = 'admin@takaful.local', ADMIN_PASSWORD = 'ChangeMe123', DATABASE_URL, PORT = 3000 } = process.env;
+const MAIN = 'main', TRIAL_OPS = +process.env.TRIAL_OPS || 15;     // المؤسسة الرئيسية (غير محدودة) + عدد عمليات التجربة المجانية
+// الباقات (الأسعار بالدينار العراقي) — عدّلها هنا فقط
+const PLANS = [
+  { id: 'm1', name: 'الأساسية', months: 1, price: 10000, note: 'شهر واحد' },
+  { id: 'm3', name: 'ربع سنوية', months: 3, price: 27000, note: '3 أشهر — وفّر 10%' },
+  { id: 'm12', name: 'سنوية', months: 12, price: 100000, note: '12 شهراً — وفّر 17%' },
+];
 const SECRET = process.env.SECRET || crypto.randomBytes(32).toString('hex');
 const app = express();
 app.disable('x-powered-by');
@@ -35,32 +42,59 @@ const serial = fn => (lock = lock.then(fn, fn));
 
 /* ---------- كلمات المرور والرمز ---------- */
 const sign = d => crypto.createHmac('sha256', SECRET).update(d).digest('base64url');
-const mkToken = email => { const b = Buffer.from(JSON.stringify({ email, exp: Date.now() + 7 * 864e5 })).toString('base64url'); return b + '.' + sign(b); };
+const mkToken = (email, tid = MAIN) => { const b = Buffer.from(JSON.stringify({ email, tid, exp: Date.now() + 7 * 864e5 })).toString('base64url'); return b + '.' + sign(b); };
 const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 const scrypt = (p, s) => new Promise((ok, no) => crypto.scrypt(String(p), s, 32, (e, k) => e ? no(e) : ok(k.toString('hex'))));
 const lc = s => String(s || '').trim().toLowerCase();
-async function setPass(email, pw) {
-  const c = (await store.get('creds')) || {}, s = crypto.randomBytes(16).toString('hex');
+const kS = t => t === MAIN ? 'state' : 'state:' + t, kC = t => t === MAIN ? 'creds' : 'creds:' + t;
+async function setPass(email, pw, tid = MAIN) {
+  const c = (await store.get(kC(tid))) || {}, s = crypto.randomBytes(16).toString('hex');
   c[lc(email)] = { s, h: await scrypt(pw, s) };
-  await store.set('creds', c);
+  await store.set(kC(tid), c);
 }
-async function checkPass(email, pw) {
-  const c = (await store.get('creds')) || {}, r = c[lc(email)];
+async function checkPass(email, pw, tid = MAIN) {
+  const c = (await store.get(kC(tid))) || {}, r = c[lc(email)];
   if (r) return safeEq(await scrypt(pw, r.s), r.h);
-  return lc(email) === lc(ADMIN_EMAIL) && safeEq(pw, ADMIN_PASSWORD);
+  return tid === MAIN && lc(email) === lc(ADMIN_EMAIL) && safeEq(pw, ADMIN_PASSWORD);
 }
-const stateOf = async () => (await store.get('state')) || { S: {} };
+const stateOf = async (tid = MAIN) => (await store.get(kS(tid))) || { S: {} };
+
+/* ---------- المؤسسات المسجّلة (حسابات تجريبية/مشتركة) ---------- */
+const tenantsOf = async () => (await store.get('tenants')) || {};
+const accountsOf = async () => (await store.get('accounts')) || {};          // بريد ← معرّف المؤسسة
+const tidOf = async email => (await accountsOf())[lc(email)] || MAIN;
+const isTid = t => t === MAIN || /^t_[a-f0-9]{10}$/.test(String(t));
+// حالة الاشتراك: unlimited (الرئيسية) | trial | trial_ended | active | expired
+function subInfo(t) {
+  if (!t) return { state: 'unlimited' };
+  const now = Date.now(), base = { org: t.org, ops: t.ops || 0, limit: t.limit || TRIAL_OPS, until: t.paidUntil || 0, plan: t.plan || '' };
+  if (t.paidUntil && t.paidUntil > now) return { ...base, state: 'active' };
+  if (t.paidUntil) return { ...base, state: 'expired' };
+  return { ...base, state: base.ops >= base.limit ? 'trial_ended' : 'trial' };
+}
+// يحجز البريد لمؤسسة؛ false عند التعارض مع مؤسسة أخرى
+async function claimEmail(email, tid) {
+  const e = lc(email), idx = await accountsOf();
+  if (idx[e] && idx[e] !== tid) return false;
+  if (tid !== MAIN) {
+    if (e === lc(ADMIN_EMAIL) || ((await store.get('creds')) || {})[e]) return false;
+    if (((await stateOf(MAIN)).S?.users || []).some(x => lc(x.email) === e && !x.deleted)) return false;
+    if (!idx[e]) { idx[e] = tid; await store.set('accounts', idx); }
+  } else if (idx[e]) return false;
+  return true;
+}
 
 // يحدد المستخدم وصلاحياته من الحالة المخزّنة
-async function resolveUser(email) {
-  const S = (await stateOf()).S || {};
+async function resolveUser(email, tid = MAIN) {
+  const S = (await stateOf(tid)).S || {};
   const u = (S.users || []).find(x => lc(x.email) === lc(email) && !x.deleted);
   if (u) {
     if (u.status !== 'مفعل') return null;
     const role = (S.roles || []).find(r => r.id === u.role && !r.deleted);
     return { email: u.email, id: u.id, name: u.name, perms: new Set(role ? role.perms : []) };
   }
-  if (lc(email) === lc(ADMIN_EMAIL)) return { email, id: null, name: 'مدير النظام', perms: new Set(['*']) };
+  const owner = tid === MAIN ? ADMIN_EMAIL : ((await tenantsOf())[tid] || {}).owner;
+  if (owner && lc(email) === lc(owner)) return { email, id: null, name: 'مدير النظام', perms: new Set(['*']) };
   return null;
 }
 const auth = async (req, res, next) => {
@@ -69,8 +103,8 @@ const auth = async (req, res, next) => {
     if (b && s && safeEq(s, sign(b))) {
       const p = JSON.parse(Buffer.from(b, 'base64url'));
       if (p.exp > Date.now()) {
-        const u = await resolveUser(p.email);
-        if (u) { u.has = k => u.perms.has('*') || u.perms.has(k); req.user = u; return next(); }
+        const tid = isTid(p.tid) ? p.tid : MAIN, u = await resolveUser(p.email, tid);
+        if (u) { u.has = k => u.perms.has('*') || u.perms.has(k); req.user = u; req.tid = tid; return next(); }
       }
     }
   } catch {}
@@ -95,6 +129,13 @@ function canWrite(u, c) {
   const e = c === 'transfers' ? 'funds' : c;
   return WRITE_KEYS.some(a => u.has(e + '.' + a)) || u.has('system.restore') ||
     (c === 'donations' && u.has('donations.confirm')) || (c === 'expenses' && u.has('expenses.approve'));
+}
+// عمليات التجربة: كل سجل جديد أو معدَّل (بما فيه الحذف الناعم) في الأقسام التشغيلية
+const OPS_COLL = ['funds', 'donors', 'areas', 'families', 'beneficiaries', 'campaigns', 'projects', 'donations', 'expenses', 'transfers'];
+function countOps(cur, merged) {
+  let n = 0;
+  for (const c of OPS_COLL) { const m = new Map((cur[c] || []).map(x => [x.id, x._u || 0])); for (const x of merged[c] || []) if (!m.has(x.id) || (x._u || 0) > m.get(x.id)) n++; }
+  return n;
 }
 const isAll = (S, roleId) => { const r = (S.roles || []).find(x => x.id === roleId); return !!(r && (r.perms || []).includes('*')); };
 
@@ -139,12 +180,12 @@ function mergeState(cur, inc, u) {
   return out;
 }
 // يضمن وجود حساب مدير النظام في قائمة المستخدمين
-function ensureAdmin(S) {
+function ensureAdmin(S, owner = ADMIN_EMAIL, ownerName = 'مدير النظام') {
   if (!Array.isArray(S.users)) S.users = [];
-  if (!S.users.some(x => lc(x.email) === lc(ADMIN_EMAIL))) {
+  if (!S.users.some(x => lc(x.email) === lc(owner))) {
     let role = (S.roles || []).find(r => (r.perms || []).includes('*'));
     if (!role) { role = { id: 'r_admin', name: 'مدير المؤسسة', perms: ['*'], sys: true, _c: 1, _u: 1 }; (S.roles = S.roles || []).push(role); }
-    S.users.push({ id: 'u_admin', name: 'مدير النظام', email: ADMIN_EMAIL, phone: '', role: role.id, status: 'مفعل', _c: 1, _u: 1 });
+    S.users.push({ id: 'u_admin', name: ownerName, email: owner, phone: '', role: role.id, status: 'مفعل', _c: 1, _u: 1 });
   }
 }
 
@@ -153,19 +194,19 @@ app.get('/healthz', (_, res) => res.send('ok'));
 
 app.post('/api/login', limiter('login', 15), async (req, res) => {
   try {
-    const { email = '', password = '' } = req.body || {};
-    if (!email || !password || !(await checkPass(email, String(password)))) return res.status(401).json({ error: 'invalid_credentials' });
-    const u = await resolveUser(email);
+    const { email = '', password = '' } = req.body || {}, tid = await tidOf(email);
+    if (!email || !password || !(await checkPass(email, String(password), tid))) return res.status(401).json({ error: 'invalid_credentials' });
+    const u = await resolveUser(email, tid);
     if (!u) return res.status(403).json({ error: 'suspended' });
-    res.json({ token: mkToken(u.email), email: u.email });
+    res.json({ token: mkToken(u.email, tid), email: u.email });
   } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
 });
 
 app.post('/api/password', auth, limiter('pw', 20), async (req, res) => {
   const { old = '', password = '' } = req.body || {};
   if (String(password).length < 6) return res.status(400).json({ error: 'short_password' });
-  if (!(await checkPass(req.user.email, String(old)))) return res.status(403).json({ error: 'wrong_password' });
-  await setPass(req.user.email, String(password));
+  if (!(await checkPass(req.user.email, String(old), req.tid))) return res.status(403).json({ error: 'wrong_password' });
+  await setPass(req.user.email, String(password), req.tid);
   res.json({ ok: true });
 });
 
@@ -175,18 +216,37 @@ app.post('/api/users/credentials', auth, async (req, res) => {
   if (!(req.user.has('users.create') || req.user.has('users.edit'))) return res.status(403).json({ error: 'forbidden' });
   if (!/^\S+@\S+\.\S+$/.test(email)) return res.status(400).json({ error: 'bad_email' });
   if (String(password).length < 6) return res.status(400).json({ error: 'short_password' });
-  const S = (await stateOf()).S || {}, target = (S.users || []).find(x => lc(x.email) === lc(email) && !x.deleted);
+  const S = (await stateOf(req.tid)).S || {}, target = (S.users || []).find(x => lc(x.email) === lc(email) && !x.deleted);
   if (target && isAll(S, target.role) && !req.user.has('*')) return res.status(403).json({ error: 'forbidden' });
-  await setPass(email, String(password));
+  if (!(await claimEmail(email, req.tid))) return res.status(409).json({ error: 'email_taken' });
+  await setPass(email, String(password), req.tid);
   res.json({ ok: true });
 });
 
+/* ---------- API: إنشاء حساب مؤسسة (تجربة مجانية) ---------- */
+app.post('/api/register', limiter('reg', 6, 36e5), (req, res) => serial(async () => {
+  try {
+    const b = req.body || {}, org = String(b.org || '').trim(), name = String(b.name || '').trim(), email = lc(b.email), pw = String(b.password || '');
+    if (org.length < 2 || org.length > 80 || name.length < 2 || name.length > 60) return res.status(400).json({ error: 'bad_name' });
+    if (!/^\S+@\S+\.\S+$/.test(email) || email.length > 120) return res.status(400).json({ error: 'bad_email' });
+    if (pw.length < 6 || pw.length > 100) return res.status(400).json({ error: 'short_password' });
+    const tid = 't_' + crypto.randomBytes(5).toString('hex');
+    if (!(await claimEmail(email, tid))) return res.status(409).json({ error: 'email_taken' });
+    const T = await tenantsOf();
+    T[tid] = { id: tid, org, name, owner: email, created: Date.now(), ops: 0, limit: TRIAL_OPS, paidUntil: 0, plan: '', history: [] };
+    await store.set('tenants', T);
+    await setPass(email, pw, tid);
+    res.json({ token: mkToken(email, tid), email });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
+}));
+
 /* ---------- API: الحالة ---------- */
-app.get('/api/me', auth, (req, res) => res.json({ email: req.user.email, perms: [...req.user.perms] }));
+const subOfReq = async req => req.tid === MAIN ? null : subInfo((await tenantsOf())[req.tid]);
+app.get('/api/me', auth, async (req, res) => res.json({ email: req.user.email, perms: [...req.user.perms], tid: req.tid, sub: await subOfReq(req), plans: PLANS }));
 
 app.get('/api/state', auth, async (req, res) => {
-  const st = await stateOf(); st.S = st.S || {};
-  if (req.user.has('*')) ensureAdmin(st.S);
+  const st = await stateOf(req.tid); st.S = st.S || {};
+  if (req.user.has('*')) { const t = req.tid === MAIN ? null : (await tenantsOf())[req.tid]; ensureAdmin(st.S, t ? t.owner : ADMIN_EMAIL, t ? t.name : 'مدير النظام'); }
   res.json({ S: st.S });
 });
 
@@ -194,32 +254,43 @@ app.put('/api/state', auth, (req, res) => serial(async () => {
   try {
     const inc = req.body && req.body.S;
     if (!inc || typeof inc !== 'object') return res.status(400).json({ error: 'bad_body' });
-    const st = await stateOf(), cur = st.S || {};
+    const st = await stateOf(req.tid), cur = st.S || {}, T = req.tid === MAIN ? null : await tenantsOf(), t = T && T[req.tid];
+    if (T && !t) return res.status(403).json({ error: 'suspended' });
     const first = !Object.keys(cur).length;
     const merged = first && req.user.has('*') ? { ...inc } : mergeState(cur, inc, req.user);
     if (first) for (const c of COLL) merged[c] = Array.isArray(merged[c]) ? merged[c] : [];
-    ensureAdmin(merged);
-    await store.set('state', { S: merged });
-    res.json({ S: merged });
+    ensureAdmin(merged, t ? t.owner : ADMIN_EMAIL, t ? t.name : 'مدير النظام');
+    if (t && first) merged.P = { ...(merged.P || {}), name: t.org, _u: Date.now() };
+    if (t && !first) {                                                // حدّ التجربة / الاشتراك
+      const d = countOps(cur, merged), sb = subInfo(t);
+      if (d > 0) {
+        if (sb.state === 'expired' || sb.state === 'trial_ended' || (sb.state === 'trial' && t.ops + d > t.limit))
+          return res.status(402).json({ error: sb.state === 'expired' ? 'subscription_expired' : 'trial_ended', sub: sb.state === 'trial' ? { ...sb, state: 'trial_ended' } : sb, plans: PLANS });
+        if (sb.state === 'trial') { t.ops += d; await store.set('tenants', T); }
+      }
+    }
+    await store.set(kS(req.tid), { S: merged });
+    res.json({ S: merged, sub: t ? subInfo(t) : null });
   } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
 }));
 
 /* ---------- API: الصور (شعار/غلاف) ---------- */
 const IMG = { logo: 2 * 1024 * 1024, cover: 4 * 1024 * 1024 };
+const imgKey = (tid, name) => tid === MAIN ? 'img:' + name : `img:${tid}:${name}`;
 app.post('/api/upload/:name', auth, need('settings.public'), async (req, res) => {
   const name = req.params.name, d = String(req.body?.data || '');
   const m = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(d);
   if (!IMG[name] || !m) return res.status(400).json({ error: 'bad_image' });
   if (Buffer.from(m[2], 'base64').length > IMG[name]) return res.status(413).json({ error: 'too_large' });
-  await store.set('img:' + name, { type: m[1], b64: m[2], v: Date.now() });
-  res.json({ url: `/api/img/${name}?v=${Date.now()}` });
+  await store.set(imgKey(req.tid, name), { type: m[1], b64: m[2], v: Date.now() });
+  res.json({ url: `/api/img/${name}?${req.tid === MAIN ? '' : 't=' + req.tid + '&'}v=${Date.now()}` });
 });
 app.delete('/api/upload/:name', auth, need('settings.public'), async (req, res) => {
-  if (IMG[req.params.name]) await store.set('img:' + req.params.name, null);
+  if (IMG[req.params.name]) await store.set(imgKey(req.tid, req.params.name), null);
   res.json({ ok: true });
 });
 app.get('/api/img/:name', async (req, res) => {
-  const r = IMG[req.params.name] && await store.get('img:' + req.params.name);
+  const tid = isTid(req.query.t) ? req.query.t : MAIN, r = IMG[req.params.name] && await store.get(imgKey(tid, req.params.name));
   if (!r) return res.status(404).end();
   res.set({ 'Content-Type': r.type, 'Cache-Control': 'public, max-age=300' }).send(Buffer.from(r.b64, 'base64'));
 });
@@ -241,6 +312,27 @@ app.get('/api/media/:id', async (req, res) => {
   if (!r) return res.status(404).end();
   res.set({ 'Content-Type': r.type, 'Cache-Control': 'public, max-age=86400' }).send(Buffer.from(r.b64, 'base64'));
 });
+
+/* ---------- API: إدارة الاشتراكات (مدير المنصة فقط) ---------- */
+const platformAdmin = (req, res, next) => req.tid === MAIN && req.user.has('*') ? next() : res.status(403).json({ error: 'forbidden' });
+app.get('/api/admin/tenants', auth, platformAdmin, async (_, res) => {
+  const T = await tenantsOf();
+  res.json({ plans: PLANS, tenants: Object.values(T).sort((a, b) => b.created - a.created).map(t => ({ id: t.id, org: t.org, name: t.name, owner: t.owner, created: t.created, history: t.history || [], ...subInfo(t) })) });
+});
+app.post('/api/admin/subscribe', auth, platformAdmin, (req, res) => serial(async () => {
+  try {
+    const { tid, planId, extraOps } = req.body || {}, T = await tenantsOf(), t = T[tid];
+    if (!t) return res.status(404).json({ error: 'not_found' });
+    if (planId) {
+      const p = PLANS.find(x => x.id === planId); if (!p) return res.status(400).json({ error: 'bad_plan' });
+      const from = Math.max(Date.now(), t.paidUntil || 0), d = new Date(from); d.setMonth(d.getMonth() + p.months);
+      t.paidUntil = d.getTime(); t.plan = p.name; (t.history = t.history || []).push({ ts: Date.now(), plan: p.name, price: p.price, by: req.user.email });
+    }
+    if (+extraOps > 0) t.limit = (t.limit || TRIAL_OPS) + Math.min(+extraOps, 1000);
+    await store.set('tenants', T);
+    res.json({ ok: true, ...subInfo(t) });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
+}));
 
 /* ---------- API: عام (للزوار) ---------- */
 const num = v => +v || 0;

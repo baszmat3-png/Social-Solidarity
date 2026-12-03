@@ -398,7 +398,8 @@ app.use((_, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 /* ---------- منع الخمول: الخادم ينبّه نفسه كل 10 دقائق عبر رابطه العام ---------- */
 function keepAlive() {
   const url = process.env.KEEPALIVE_URL || process.env.RENDER_EXTERNAL_URL;
-  if (!url || process.env.KEEPALIVE === 'off') return;
+  // متوقف افتراضياً لتوفير ساعات Render المجانية؛ فعّله بوضع KEEPALIVE=on
+  if (!url || process.env.KEEPALIVE !== 'on') return;
   const ping = () => fetch(url.replace(/\/$/, '') + '/healthz', { signal: AbortSignal.timeout(20000) }).catch(e => console.log('keep-alive:', e.message));
   setInterval(ping, 10 * 60 * 1000).unref();
   console.log('keep-alive مفعّل: ' + url);
